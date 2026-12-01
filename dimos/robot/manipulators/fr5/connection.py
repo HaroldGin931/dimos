@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future
 from hashlib import sha256
 import ipaddress
 import math
@@ -30,7 +29,7 @@ from types import ModuleType
 from typing import Any, Literal, Protocol
 import xmlrpc.client
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from reactivex.disposable import Disposable
 import requests
 from typing_extensions import Self
@@ -41,14 +40,12 @@ from dimos.control.contract.convert import joint_state_to_values
 from dimos.control.contract.keys import Interface
 from dimos.control.contract.limits import model_limit, movable_joints
 from dimos.core.core import rpc
+from dimos.core.global_config import global_config
 from dimos.core.stream import In, Out
 from dimos.msgs.sensor_msgs.JointState import JointState
+from dimos.msgs.std_msgs.Float32 import Float32
 from dimos.robot.manipulators.fr5.cnde import install_cnde_reader
-from dimos.robot.manipulators.fr5.config import (
-    FR5_GRIPPER_JOINT,
-    FR5_JOINT_NAMES,
-    fr5_coordinator_connection,
-)
+from dimos.robot.manipulators.fr5.config import FR5_JOINT_NAMES, fr5_coordinator_connection
 from dimos.spec.utils import Spec
 from dimos.utils.logging_config import setup_logger
 
@@ -63,7 +60,9 @@ _NOTICES = {(10, 0): "a singular pose"}
 _NOTICE_LOG_INTERVAL_S = 5.0
 FR5_DEFAULT_IP = "192.168.58.2"
 _SERVO_START = 689
+_SERVO_END = 690
 _SERVO_J = 376
+_SERVO_END_TIMEOUT_S = 1.0
 _SDK_RPC_PORT = 20003
 _WEBAPP_VERSION = "3.9.5"
 _SDK_TAG = "v2.2.5_robot_v3.9.5"
@@ -85,23 +84,10 @@ _FAULT_CAUSES = {
 # within _SETTLE_S, before it takes commands again.
 _STEADY_S = 0.5
 _SETTLE_S = 3.0
-# The gripper's device ID on the controller, as the WebAPP shows it.
-_GRIPPER_ID = 1
-# MoveGripper's speed and force, in percent, and how long the controller gives
-# the fingers to arrive, in ms. With a force of 0 the fingers do not move.
-_GRIPPER_SPEED = 30
-_GRIPPER_FORCE = 30
-_GRIPPER_MOVE_MS = 5000
-# After MoveGripper, how long until the feedback shows the fingers moving, and
-# after the last of the moves asked for, how long until the arm is streamed
-# targets again.
-_GRIPPER_START_S = 0.3
-_GRIPPER_SETTLE_S = 2.0
-# How long between resetting the gripper and activating it, and how long it
-# is then given to find its ends.
-_GRIPPER_RESET_S = 1.0
-_GRIPPER_ACTIVATE_S = 15.0
 _RPC_TIMEOUT_S = 2.0
+_GRIPPER_RESET_DELAY_S = 1.0
+_GRIPPER_ACTIVATION_TIMEOUT_S = 15.0
+_GRIPPER_RETRY_CODES = frozenset({73, 203})
 
 
 class FR5CommanderSpec(Spec, Protocol):
@@ -115,20 +101,21 @@ class FR5ConnectionConfig(ConnectionConfig):
 
     Attributes:
         ip: The controller's IP address; FAIRINO ships it as 192.168.58.2.
-        gripper: DH-Robotics' PGI-140-80 gripper is on its flange, configured
-            on the controller as pre-adapted device 1.
-            It is driven as the joint ``arm/gripper``, how far each finger is
-            from closed, in metres.
         source: Always "arm": the driver names the joints ``arm/j1`` ... ``arm/j6``.
         jump_limit_s: How far a joint target may be from where the joint is,
             in seconds at the joint's top speed (its URDF velocity limit).
     """
 
     ip: str = FR5_DEFAULT_IP
-    gripper: bool = False
     source: Literal["arm"] = "arm"
     joint_commands: dict[str, tuple[Interface, ...]] = {}
     jump_limit_s: float = LINK_TIMEOUT_S
+    gripper: bool = False
+    gripper_index: int = Field(default=1, ge=1, le=16)
+    gripper_type: int = Field(default=0, ge=0, le=1, description="0 parallel, 1 rotary")
+    gripper_speed_pct: int = Field(default=100, ge=0, le=100)
+    gripper_force_pct: int = Field(default=20, ge=0, le=100)
+    gripper_timeout_ms: int = Field(default=10000, ge=0, le=30000)
 
     @field_validator("ip")
     @classmethod
@@ -138,7 +125,7 @@ class FR5ConnectionConfig(ConnectionConfig):
 
     @model_validator(mode="after")
     def _defaults(self) -> Self:
-        declaration = fr5_coordinator_connection(self.gripper)
+        declaration = fr5_coordinator_connection()
         if self.model is None:
             self.model = declaration.model
         if not self.joint_commands:
@@ -152,28 +139,25 @@ class FR5Connection(ConnectionModule):
     A servo session starts with the first command and ends on ``halt``, e.g.
     when commands stop; the next command starts a new one. Stale feedback, a
     fault, a safety stop, a disabled arm, a target too far from the measured
-    position, or a refused or unanswered UDP command ends the session, and the
-    arm takes no command until ``clear_errors()``; its joints are still
-    reported. An arm in such a state at start-up starts the same way. A target
-    further ahead than the joint's top speed covers in one period is approached
-    one such step per ServoJ. The controller's singular-pose notice is logged
-    and ends nothing.
+    position, or a refused UDP command ends the session, and the arm takes no
+    command until ``clear_errors()``; its joints are still reported. An arm in
+    such a state at start-up starts the same way. A target further ahead than
+    the joint's top speed covers in one period is approached one such step per
+    ServoJ. The controller's singular-pose notice is logged and ends nothing.
 
-    With ``config.gripper``, the joint ``arm/gripper`` opens and closes the
-    gripper (0 m closed, 0.04 m open); each new target is passed to the
-    controller from a thread of its own, and the gripper's position goes out on
-    ``joint_state`` in a message of its own. At start and in
-    ``clear_errors()``, a gripper that is not activated is activated, its
-    fingers running through their travel, and one that has not moved since it
-    was activated is opened: until then it reports itself closed wherever its
-    fingers are.
+    When ``gripper`` is enabled, a dedicated worker serializes and coalesces
+    ``tool_opening`` commands, pauses any active ServoJ session before calling
+    ``ActGripper`` / ``MoveGripper`` (non-blocking, confirmed on CNDE), and
+    lets the next arm command resume ServoJ cleanly once the jaw finishes.
     """
 
     config: FR5ConnectionConfig
     # Set by the blueprint when it has a coordinator.
     _commander: FR5CommanderSpec | None = None
     position_command: In[JointState]
+    tool_opening: In[Float32]
     joint_state: Out[JointState]
+    tool_opening_state: Out[Float32]
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -189,38 +173,28 @@ class FR5Connection(ConnectionModule):
         self._feedback_stamp: tuple[int, int] | None = None
         self._last_target: list[float] = []
         self._started_servo = False
-        # The UDP frame and command awaiting its reply, and the reply deadline.
-        self._pending: tuple[int, int, float] | None = None
-        self._replies: SimpleQueue[tuple[int, int, str, float]] = SimpleQueue()
+        # The UDP frame and command awaiting its reply (stop-and-wait flow control).
+        self._pending: tuple[int, int] | None = None
+        self._replies: SimpleQueue[tuple[int, int, str]] = SimpleQueue()
         self._fault: str | None = None
         self._notice_logged_at = float("-inf")
         self._stop_reader = threading.Event()
         self._reader: threading.Thread | None = None
-        # The gripper's target and the one last passed to the controller, in m.
-        self._gripper_target: float | None = None
-        self._gripper_sent: float | None = None
-        self._gripper_measured = 0.0
-        # Set by write with a new gripper target, cleared by the gripper's thread.
-        self._gripper_moving = False
-        # How far each finger opens, in m: the gripper joint's upper limit in the model.
-        self._gripper_travel = 0.0
-        self._gripper_wake = threading.Event()
-        # Asked for by _ready_gripper and settled by the gripper's thread: the
-        # request, and whether to reset and activate the gripper first.
-        self._gripper_readying: tuple[Future[None], bool] | None = None
-        # The gripper's position is reported from when it is known.
-        self._gripper_ready = False
-        self._gripper_thread: threading.Thread | None = None
+        self._gripper_feedback = threading.Condition(self._hardware_lock)
+        self._gripper_request: Float32 | None = None
+        self._gripper_busy = False
+        self._gripper_worker: threading.Thread | None = None
+        # The opening last published, and when.
+        self._jaw_sent: tuple[float, float] | None = None
 
     def connect(self) -> None:
+        if global_config.simulation:
+            raise ValueError("FR5Connection requires hardware and cannot run with --simulation")
         assert self.config.model is not None
         joints = movable_joints(self.config.model)
-        names = (*FR5_JOINT_NAMES, *((FR5_GRIPPER_JOINT,) if self.config.gripper else ()))
-        if tuple(joint.name for joint in joints) != names:
-            raise ValueError(f"FR5Connection drives the joints {', '.join(names)}")
-        speeds = [model_limit(joint, Interface.VELOCITY).hi or 0.0 for joint in joints[:6]]
-        if self.config.gripper:
-            self._gripper_travel = model_limit(joints[6], Interface.POSITION).hi or 0.0
+        if tuple(joint.name for joint in joints) != FR5_JOINT_NAMES:
+            raise ValueError(f"FR5Connection drives the joints {', '.join(FR5_JOINT_NAMES)}")
+        speeds = [model_limit(joint, Interface.VELOCITY).hi or 0.0 for joint in joints]
         self._step_limits = [speed * SERVO_PERIOD_S for speed in speeds]
         self._reach = [speed * self.config.jump_limit_s for speed in speeds]
         sdk = self._sdk = _open_sdk(self.config.ip, gripper=self.config.gripper)
@@ -254,22 +228,248 @@ class FR5Connection(ConnectionModule):
                 )
             )
         )
-        self._reader = threading.Thread(target=self._read_loop, name="FR5 feedback", daemon=True)
-        self._reader.start()
         if self.config.gripper:
-            self._gripper_thread = threading.Thread(
+            self.register_disposable(Disposable(self.tool_opening.subscribe(self._on_tool_opening)))
+            self._gripper_worker = threading.Thread(
                 target=self._gripper_loop, name="FR5 gripper", daemon=True
             )
-            self._gripper_thread.start()
-            self._ready_gripper()
+            self._gripper_worker.start()
+        self._reader = threading.Thread(target=self._read_loop, name="FR5 feedback", daemon=True)
+        self._reader.start()
+
+    def _on_tool_opening(self, opening: Float32) -> None:
+        with self._gripper_feedback:
+            self._gripper_request = opening
+            self._gripper_feedback.notify_all()
+
+    def _gripper_loop(self) -> None:
+        while not self._stop_reader.is_set():
+            with self._gripper_feedback:
+                self._gripper_feedback.wait_for(
+                    lambda: self._stop_reader.is_set() or self._gripper_request is not None
+                )
+                if self._stop_reader.is_set():
+                    return
+                opening = self._gripper_request
+                assert opening is not None
+                self._gripper_request = None
+                self._gripper_busy = True
+            try:
+                self._drive_gripper(opening)
+            finally:
+                with self._gripper_feedback:
+                    if self._gripper_request is None or self._stop_reader.is_set():
+                        self._gripper_busy = False
+
+    def _check_gripper_ready(self) -> None:
+        if not self._connected or self._stop_reader.is_set():
+            raise RuntimeError("FR5 is stopped")
+        if time.monotonic() - self._measured_at > LINK_TIMEOUT_S:
+            raise ConnectionError("FR5 joint feedback timed out")
+        self._check_stops()
+
+    def _gripper_active(self, index: int) -> bool:
+        self._check_gripper_ready()
+        return bool(self._state.gripper_active & (1 << (index - 1)))
+
+    def _gripper_motion_status(self, index: int) -> int:
+        status = int(self._state.gripper_motiondone)
+        if self._state.gripper_fault or status not in (0, 1, 2):
+            raise RuntimeError(
+                f"gripper {index} reports fault={self._state.gripper_fault}, "
+                f"motion status={status}, position={self._state.gripper_position}%"
+            )
+        return status
+
+    def _await_udp_reply(
+        self, frame: int, command: int, timeout_s: float = _SERVO_END_TIMEOUT_S
+    ) -> None:
+        deadline = time.monotonic() + timeout_s
+        while not self._stop_reader.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                received, kind, content = self._replies.get(timeout=min(remaining, 0.05))
+            except Empty:
+                continue
+            if (received, kind) != (frame, command):
+                continue
+            if content.strip() not in {"1", "errcode:0"}:
+                logger.warning(
+                    "FR5 UDP command returned unexpected reply before gripper move",
+                    command=command,
+                    frame=frame,
+                    reply=content,
+                )
+            return
+
+    def _end_servo_for_gripper(self) -> None:
+        """End any active ServoJ session before an XML-RPC gripper call.
+
+        On FR5 v3.9.5, MoveGripper and ServoJ share the controller's motion
+        pipeline; calling MoveGripper repeatedly during an open ServoMoveStart
+        session blocks XML-RPC indefinitely. Ending ServoJ cleanly first lets
+        MoveGripper return in ~15 ms and ServoMoveStart resume seamlessly.
+        """
+        with self._hardware_lock:
+            if not self._started_servo:
+                return
+            pending = self._pending
+            self._started_servo = False
+            self._pending = None
+            self._last_target = []
+        if pending is not None:
+            self._await_udp_reply(pending[0], pending[1])
+        with self._hardware_lock:
+            if not self._connected or self._stop_reader.is_set() or self._sdk is None:
+                return
+            frame = self._sdk._udp_count
+            _check("ServoMoveEnd", self._sdk.ServoMoveEnd(cmdType=1))
+        self._await_udp_reply(frame, _SERVO_END)
+
+    def _activate_gripper(self, index: int) -> None:
+        _check(
+            "ActGripper",
+            _rpc(
+                self.config.ip,
+                "ActGripper",
+                index,
+                0,
+                read_timeout_s=_GRIPPER_ACTIVATION_TIMEOUT_S,
+            ),
+        )
+        if self._stop_reader.wait(_GRIPPER_RESET_DELAY_S):
+            raise RuntimeError("FR5 is stopped")
+        with self._hardware_lock:
+            self._check_gripper_ready()
+        _check(
+            "ActGripper",
+            _rpc(
+                self.config.ip,
+                "ActGripper",
+                index,
+                1,
+                read_timeout_s=_GRIPPER_ACTIVATION_TIMEOUT_S,
+            ),
+        )
+        with self._gripper_feedback:
+            if not self._gripper_feedback.wait_for(
+                lambda: self._gripper_active(index) and not self._state.gripper_fault,
+                _GRIPPER_ACTIVATION_TIMEOUT_S,
+            ):
+                raise TimeoutError(
+                    f"FR5 gripper {index} did not confirm activation "
+                    f"(active={self._state.gripper_active}, fault={self._state.gripper_fault})"
+                )
+
+    def _move_gripper_rpc(self, index: int, target: int) -> int:
+        timeout_s = self.config.gripper_timeout_ms / 1000
+        return int(
+            _rpc(
+                self.config.ip,
+                "MoveGripper",
+                index,
+                target,
+                self.config.gripper_speed_pct,
+                self.config.gripper_force_pct,
+                self.config.gripper_timeout_ms,
+                1,  # Non-blocking on the controller; confirm completion via CNDE feedback.
+                self.config.gripper_type,
+                0.0,
+                0,
+                0,
+                read_timeout_s=timeout_s + _RPC_TIMEOUT_S,
+            )
+        )
+
+    def _drive_gripper(self, opening: Float32) -> None:
+        try:
+            if not 0 <= opening.data <= 1:
+                raise ValueError("gripper opening must be between 0 and 1")
+            index = self.config.gripper_index
+            target = round(100 * opening.data)
+            with self._hardware_lock:
+                needs_activation = not self._gripper_active(index) or bool(
+                    self._state.gripper_fault
+                )
+            self._end_servo_for_gripper()
+            if needs_activation:
+                self._activate_gripper(index)
+            with self._hardware_lock:
+                if self._gripper_request is not None:
+                    return
+                if not self._gripper_active(index):
+                    raise RuntimeError(f"FR5 gripper {index} lost activation")
+                closing = target == 0 or target < self._state.gripper_position
+            code = self._move_gripper_rpc(index, target)
+            if code in _GRIPPER_RETRY_CODES:
+                logger.warning(
+                    "FR5 MoveGripper failed; re-activating gripper and retrying",
+                    index=index,
+                    code=code,
+                )
+                self._activate_gripper(index)
+                with self._hardware_lock:
+                    if self._gripper_request is not None:
+                        return
+                    closing = target == 0 or target < self._state.gripper_position
+                code = self._move_gripper_rpc(index, target)
+            _check("MoveGripper", code)
+            replied_at = time.monotonic()
+            timeout_s = self.config.gripper_timeout_ms / 1000
+            with self._gripper_feedback:
+                confirmed = self._gripper_feedback.wait_for(
+                    lambda: self._gripper_at_target(index, target, closing, replied_at),
+                    max(timeout_s, LINK_TIMEOUT_S),
+                )
+                position = self._state.gripper_position
+                status = self._state.gripper_motiondone
+                if (
+                    confirmed
+                    and self._gripper_request is not None
+                    and 0 <= self._gripper_request.data <= 1
+                    and round(100 * self._gripper_request.data) == target
+                ):
+                    self._gripper_request = None
+            if not confirmed:
+                raise TimeoutError(
+                    f"gripper {index} did not confirm {target}% opening "
+                    f"(position={position}%, motion status={status})"
+                )
+            logger.info(
+                "FR5 gripper move confirmed",
+                index=index,
+                target_pct=target,
+                position_pct=position,
+                motion_status=status,
+            )
+        except TimeoutError as error:
+            with self._hardware_lock:
+                self._gripper_request = None
+            self._report(f"gripper command failed: {error}")
+        except (OSError, RuntimeError, ValueError, xmlrpc.client.Error) as error:
+            self._report(f"gripper command failed: {error}")
+
+    def _gripper_at_target(self, index: int, target: int, closing: bool, replied_at: float) -> bool:
+        if not self._gripper_active(index):
+            raise RuntimeError(f"FR5 gripper {index} lost activation")
+        if self._measured_at <= replied_at:
+            return False
+        status = self._gripper_motion_status(index)
+        if status == 2:
+            return closing
+        return bool(status == 1 and abs(self._state.gripper_position - target) <= 1)
 
     @rpc
     def stop(self) -> None:
         self._stop_reader.set()
-        self._gripper_wake.set()
-        for thread in (self._reader, self._gripper_thread):
-            if thread:
-                thread.join(timeout=DEFAULT_THREAD_JOIN_TIMEOUT)
+        with self._gripper_feedback:
+            self._gripper_feedback.notify_all()
+        if self._gripper_worker is not None:
+            self._gripper_worker.join(timeout=DEFAULT_THREAD_JOIN_TIMEOUT)
+        if self._reader is not None:
+            self._reader.join(timeout=DEFAULT_THREAD_JOIN_TIMEOUT)
         try:
             super().stop()
         finally:
@@ -299,6 +499,13 @@ class FR5Connection(ConnectionModule):
                 self.halt()
                 self._read_state()
                 self._check_stops()
+                # Clear a paused controller state (program_state=3) if present.
+                stop_code = self._sdk.StopMotion()
+                if stop_code != 0:
+                    logger.warning(
+                        "FR5 StopMotion returned nonzero during clear_errors",
+                        code=stop_code,
+                    )
                 _check("ResetAllError", self._sdk.ResetAllError())
                 _check("RobotEnable", self._sdk.RobotEnable(1))
                 started = time.monotonic()
@@ -320,78 +527,24 @@ class FR5Connection(ConnectionModule):
                         raise problem
                     time.sleep(SERVO_PERIOD_S)
                 self._fault = None
-            self._ready_gripper()
         finally:
             if commander is not None:
                 commander.set_estop(False)
 
-    def _ask_gripper_thread(self, *, reset: bool) -> None:
-        """Have the gripper's thread open the gripper, after resetting and
-        activating it if ``reset``, and wait until it has."""
-        request: Future[None] = Future()
-        with self._hardware_lock:
-            self._gripper_moving = True
-            self.halt()
-            self._gripper_readying = (request, reset)
-            self._gripper_wake.set()
-        request.result(
-            timeout=_GRIPPER_RESET_S
-            + _GRIPPER_ACTIVATE_S
-            + _GRIPPER_MOVE_MS / 1000
-            + _GRIPPER_SETTLE_S
-            + 5.0
-        )
-
-    def _ready_gripper(self) -> None:
-        """Activate a gripper that is not activated, and open one whose position
-        is not known; say so if it cannot be done.
-
-        An activated gripper reports itself closed, wherever its fingers are,
-        until it has been moved once.
-        """
-        if not self.config.gripper:
-            return
-        try:
-            if not self._gripper_active():
-                self._ask_gripper_thread(reset=True)
-            elif self._state.gripper_motiondone == 0:
-                self._ask_gripper_thread(reset=False)
-        except Exception as error:
-            self._report(f"gripper not ready: {error}")
-        finally:
-            self._gripper_ready = True
-
     def write(self, values: Values) -> None:
-        # The gripper takes its target whatever state the arm is in.
-        gripper = values.get(f"{FR5_GRIPPER_JOINT}/{Interface.POSITION}")
-        if self.config.gripper and gripper is not None and gripper != self._gripper_target:
-            # A coordinator holds the gripper where it reports itself, at start
-            # and after an emergency stop: nothing to send, and sending it
-            # could loosen a grasp.
-            if abs(gripper - self._gripper_measured) < self._gripper_travel / 100:
-                self._gripper_sent = gripper
-            self._gripper_target = gripper
-            if gripper != self._gripper_sent:
-                # The servo session ends here, and the arm takes no target until
-                # the gripper has arrived: see _gripper_loop.
-                self._gripper_moving = True
-                self.halt()
-                self._gripper_wake.set()
         if self._fault is not None:
             raise RuntimeError(self._fault)
-        if self._gripper_moving:
-            return
         try:
             # Take a sample the reader has not got to yet, so that a late reader
             # is not mistaken for stale feedback.
             if self._read_state():
                 self._check_state()
             self._check_link()
-            if self._pending is not None:
-                return  # Never queue an old target behind an unacknowledged frame.
+            if self._gripper_busy or self._pending is not None:
+                return  # Wait while the gripper holds the pipeline or a frame is in flight.
             frame = self._sdk._udp_count  # The frame number the SDK sends next.
             if not self._started_servo:
-                self._pending = (frame, _SERVO_START, time.monotonic() + LINK_TIMEOUT_S)
+                self._pending = (frame, _SERVO_START)
                 self._started_servo = True
                 _check("ServoMoveStart", self._sdk.ServoMoveStart(cmdType=1))
                 return
@@ -404,7 +557,7 @@ class FR5Connection(ConnectionModule):
                         for joint, measured in zip(FR5_JOINT_NAMES, self._measured, strict=True)
                     ]
                 )
-            self._pending = (frame, _SERVO_J, time.monotonic() + LINK_TIMEOUT_S)
+            self._pending = (frame, _SERVO_J)
             _check(
                 "ServoJ",
                 self._sdk.ServoJ(
@@ -490,7 +643,6 @@ class FR5Connection(ConnectionModule):
         self._state = state
         self._measured = positions
         self._measured_at = received_at
-        self._gripper_measured = self._gripper_travel * min(state.gripper_position, 100) / 100
         if self._connected:
             wall_time = time.time() - (time.monotonic() - received_at)
             self.joint_state.publish(
@@ -502,132 +654,21 @@ class FR5Connection(ConnectionModule):
                     effort=list(state.jt_cur_tor),
                 )
             )
-            if self._gripper_ready:
-                # The gripper reports no speed or effort, so it has a message of its own.
-                self.joint_state.publish(
-                    JointState(
-                        ts=wall_time, name=[FR5_GRIPPER_JOINT], position=[self._gripper_measured]
-                    )
-                )
+            if self.config.gripper:
+                self._publish_jaw(state)
         return True
 
-    def _gripper_active(self) -> bool:
-        """Whether the newest sample shows the gripper activated."""
-        # One bit per device ID, from ID 1 in bit 0.
-        state = self._state
-        return state is not None and bool(state.gripper_active >> (_GRIPPER_ID - 1) & 1)
-
-    def _gripper_loop(self) -> None:
-        """Move the gripper to each new target, with the arm's servo session ended.
-
-        While the arm is streamed ServoJ, a gripper move makes the controller
-        stop answering for over a second as the move ends: ServoJ replies and
-        later gripper commands time out. So ``write`` ends the servo session
-        and sends the arm nothing until the gripper has arrived. The arm stays
-        where it is meanwhile; what the commander had under way is then
-        dropped, as by ``clear_errors()``, so the arm does not jump to where a
-        trajectory or a jog got to without it.
-        """
-        while self._gripper_wake.wait() and not self._stop_reader.is_set():
-            self._gripper_wake.clear()
-            moved = False
-            with self._hardware_lock:
-                readying, self._gripper_readying = self._gripper_readying, None
-            if readying is not None:
-                request, reset = readying
-                moved = True
-                try:
-                    if reset:
-                        self._reset_and_activate_gripper()
-                    self._move_gripper(self._gripper_travel)
-                    request.set_result(None)
-                except Exception as error:
-                    request.set_exception(error)
-                with self._hardware_lock:
-                    # A target from before, held meanwhile, is not gone back to.
-                    self._gripper_sent = self._gripper_target
-            while not self._stop_reader.is_set():
-                with self._hardware_lock:
-                    target = self._gripper_target
-                    if target is None or target == self._gripper_sent:
-                        if not moved:
-                            self._gripper_moving = False
-                        break
-                    self._gripper_sent = target
-                moved = True
-                try:
-                    self._move_gripper(target)
-                except Exception as error:
-                    self._report(f"gripper target not reached: {error}")
-            if not moved:
-                continue
-            # The controller is busy for a while after the fingers stop: the
-            # next gripper target need not wait for it, the arm's stream must.
-            time.sleep(_GRIPPER_SETTLE_S)
-            commander = self._commander
-            try:
-                if commander is not None:
-                    commander.set_estop(True)
-                    commander.set_estop(False)
-            except Exception as error:
-                self._report(f"the commander's tasks were not dropped: {error}")
-            finally:
-                with self._hardware_lock:
-                    # A target that came meanwhile keeps the arm waiting.
-                    self._gripper_moving = self._gripper_target != self._gripper_sent
-                self._gripper_wake.set()
-
-    def _reset_and_activate_gripper(self) -> None:
-        _check("ActGripper", _rpc(self.config.ip, "ActGripper", _GRIPPER_ID, 0))
-        time.sleep(_GRIPPER_RESET_S)
-        _check("ActGripper", _rpc(self.config.ip, "ActGripper", _GRIPPER_ID, 1))
-        deadline = time.monotonic() + _GRIPPER_ACTIVATE_S
-        while not self._gripper_active():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("the FR5 gripper did not activate; check it on the WebAPP")
-            time.sleep(SERVO_PERIOD_S)
-        # The controller is busy for a while after the fingers stop.
-        time.sleep(_GRIPPER_SETTLE_S)
-        logger.info("FR5 gripper activated")
-
-    def _move_gripper(self, target: float) -> None:
-        """Send the gripper to ``target`` metres and wait until it reports itself there."""
-        if not self._gripper_active():
-            raise RuntimeError("it is not activated; clear_errors() tries again")
-        percent = round(100 * min(max(target / self._gripper_travel, 0.0), 1.0))
-        started = time.monotonic()
-        # A parallel gripper; the call returns before the fingers arrive.
-        code = _rpc(
-            self.config.ip,
-            "MoveGripper",
-            _GRIPPER_ID,
-            percent,
-            _GRIPPER_SPEED,
-            _GRIPPER_FORCE,
-            _GRIPPER_MOVE_MS,
-            1,
-            0,
-            0.0,
-            0,
-            0,
-        )
-        _check("MoveGripper", code)
-        # The move shows in the feedback a few samples later.
-        time.sleep(_GRIPPER_START_S)
-        deadline = started + _GRIPPER_MOVE_MS / 1000
-        while self._state.gripper_motiondone == 0:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"it did not arrive within {_GRIPPER_MOVE_MS} ms")
-            time.sleep(SERVO_PERIOD_S)
-        state = self._state
-        logger.info(
-            "FR5 gripper moved",
-            told_percent_open=percent,
-            reports_percent_open=state.gripper_position,
-            # The controller's word for fingers stopped by something between them.
-            holding=state.gripper_motiondone == 2,
-            seconds=round(time.monotonic() - started, 2),
-        )
+    def _publish_jaw(self, state: Any) -> None:
+        """Publish the measured opening, 0 closed to 1 open, on a change and once a second."""
+        position = getattr(state, "gripper_position", None)
+        active = getattr(state, "gripper_active", 0) & (1 << (self.config.gripper_index - 1))
+        if position is None or not active:
+            return
+        opening = min(max(position / 100, 0.0), 1.0)
+        now = time.monotonic()
+        if self._jaw_sent is None or self._jaw_sent[0] != opening or now - self._jaw_sent[1] >= 1.0:
+            self._jaw_sent = (opening, now)
+            self.tool_opening_state.publish(Float32(data=opening))
 
     def _check_stops(self) -> None:
         """Raise if the newest sample shows a stop only a person can release."""
@@ -679,34 +720,27 @@ class FR5Connection(ConnectionModule):
                     except Exception as halt_error:
                         self._report(f"halt failed: {halt_error}")
                     self._report(self._fault or "")
+                finally:
+                    if self.config.gripper:
+                        self._gripper_feedback.notify_all()
 
     def _reply(self, _source: int, count: int, command: int, size: int, content: str) -> int:
-        if command in (_SERVO_START, _SERVO_J) and size == len(content):
-            self._replies.put((count, command, content, time.monotonic()))
+        if command in (_SERVO_START, _SERVO_END, _SERVO_J) and size == len(content):
+            self._replies.put((count, command, content))
         return 0
 
     def _check_link(self) -> None:
-        """Raise if feedback is stale or the pending UDP command was refused or went unanswered."""
-        now = time.monotonic()
-        if now - self._measured_at > LINK_TIMEOUT_S:
+        """Raise if feedback is stale or the pending UDP command was refused."""
+        if time.monotonic() - self._measured_at > LINK_TIMEOUT_S:
             raise ConnectionError("FR5 joint feedback timed out")
         while self._pending is not None:
-            frame, command, deadline = self._pending
+            frame, command = self._pending
             try:
-                received, kind, content, stamp = self._replies.get_nowait()
+                received, kind, content = self._replies.get_nowait()
             except Empty:
-                if now > deadline:
-                    raise ConnectionError(
-                        f"FR5 UDP reply timed out for command {command} frame={frame} "
-                        f"after {LINK_TIMEOUT_S * 1000:.0f}ms"
-                    ) from None
                 return
             if (received, kind) != (frame, command):
                 continue
-            if stamp > deadline:
-                raise ConnectionError(
-                    f"FR5 UDP reply arrived late for command {command} frame={frame}"
-                )
             if content.strip() not in {"1", "errcode:0"}:
                 raise RuntimeError(f"FR5 rejected UDP command {command}: {content!a}")
             self._pending = None
@@ -746,7 +780,7 @@ def _load_sdk() -> ModuleType:
     return sdk
 
 
-def _rpc(ip: str, method: str, *args: Any) -> Any:
+def _rpc(ip: str, method: str, *args: Any, read_timeout_s: float = _RPC_TIMEOUT_S) -> Any:
     """Call the controller once over XML-RPC, with a timeout, on a connection of its own.
 
     The vendor SDK retries socket errors forever, and shares one connection
@@ -759,9 +793,11 @@ def _rpc(ip: str, method: str, *args: Any) -> Any:
                 f"http://{ip}:{_SDK_RPC_PORT}/RPC2",
                 data=xmlrpc.client.dumps(args, method),
                 headers={"Content-Type": "text/xml"},
-                timeout=_RPC_TIMEOUT_S,
+                timeout=(_RPC_TIMEOUT_S, read_timeout_s),
                 allow_redirects=False,
             )
+        except requests.ReadTimeout as error:
+            raise TimeoutError(f"FR5 {method} did not reply within {read_timeout_s:g} s") from error
         except (requests.ConnectionError, requests.Timeout) as error:
             raise ConnectionError(
                 f"no FR5 answers at {ip}: check the cable, and that this computer has an "
@@ -804,9 +840,17 @@ def _open_sdk(ip: str, *, gripper: bool = False) -> Any:
         state.CollisionState,
         state.SafetyStop0State,
         state.SafetyStop1State,
-        *((state.GripperActive, state.GripperPosition, state.GripperMotiondone) if gripper else ()),
-        state.RobotTime,
     ]
+    if gripper:
+        fields.extend(
+            (
+                state.GripperActive,
+                state.GripperFault,
+                state.GripperMotiondone,
+                state.GripperPosition,
+            )
+        )
+    fields.append(state.RobotTime)
     _check(
         "SetRobotRealtimeStateConfig",
         Robot.SetRobotRealtimeStateConfig(fields, round(SERVO_PERIOD_S * 1000)),

@@ -13,21 +13,22 @@
 # limitations under the License.
 
 import math
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
-from dimos.control.connection.mock_joint_connection import MockJointConnection
 from dimos.control.connection_source import ConnectionSource
 from dimos.control.contract.limits import movable_joints
 from dimos.control.coordinator import TaskConfig
 from dimos.control.task import CoordinatorState, JointStateSnapshot
 from dimos.control.tasks.registry import control_task_registry
+from dimos.core.coordination.blueprint_config.parser import BlueprintConfigParser
 from dimos.core.coordination.blueprints import Blueprint, MetaBlueprint
 from dimos.core.coordination.module_coordinator import resolve_module_refs
-from dimos.core.global_config import global_config
-from dimos.manipulation.manipulation_module import ManipulationModule
+from dimos.core.stream import Out
+from dimos.manipulation.grippers.description import PGI_140_80_URDF
 from dimos.manipulation.planning.spec.validation import prepare_robot_model
 from dimos.manipulation.planning.world.roboplan_world import RoboPlanWorld
 from dimos.msgs.geometry_msgs.TwistStamped import TwistStamped
@@ -35,13 +36,14 @@ from dimos.msgs.sensor_msgs.JointState import JointState
 from dimos.msgs.std_msgs.Float32 import Float32
 from dimos.protocol.rpc.spec import RPCSpec
 from dimos.robot.manipulators.fr5.blueprints.teleop import (
+    FR5ManipulationConfig,
+    FR5ManipulationModule,
     FR5TwistCoordinator,
     _keyboard_teleop,
     fr5_remaps,
     keyboard_teleop_fr5,
 )
 from dimos.robot.manipulators.fr5.config import (
-    FR5_GRIPPER_JOINT,
     FR5_HOME_DEG,
     FR5_JOINT_NAMES,
     FR5_MAX_JOINT_VELOCITY_RAD_S,
@@ -51,7 +53,6 @@ from dimos.robot.manipulators.fr5.config import (
 )
 from dimos.robot.manipulators.fr5.connection import FR5Connection
 from dimos.teleop.keyboard.keyboard_teleop_module import KeyboardTeleopModule
-from dimos.utils.testing.waiting import wait_until
 
 
 def _modules(blueprint: MetaBlueprint) -> tuple[Blueprint, dict[type, dict[str, Any]]]:
@@ -63,11 +64,6 @@ def _tasks(modules: dict[type, dict[str, Any]]) -> dict[str, TaskConfig]:
     return {task.type: task for task in modules[FR5TwistCoordinator]["tasks"]}
 
 
-def _simulated_teleop() -> MetaBlueprint:
-    # Composed here, after --simulation is on: keyboard_teleop_fr5 was composed on import.
-    return _keyboard_teleop().remappings(fr5_remaps())
-
-
 def test_keyboard_jogs_the_wrist_through_the_connection() -> None:
     blueprint, modules = _modules(keyboard_teleop_fr5)
     tasks = _tasks(modules)
@@ -76,8 +72,13 @@ def test_keyboard_jogs_the_wrist_through_the_connection() -> None:
         KeyboardTeleopModule,
         FR5TwistCoordinator,
         FR5Connection,
-        ManipulationModule,
+        FR5ManipulationModule,
     }
+    assert modules[FR5Connection]["gripper"]
+    assert "gripper_urdf" not in modules[FR5ManipulationModule]
+    assert list(modules[FR5TwistCoordinator]["connections"][0].joint_commands) == list(
+        FR5_JOINT_NAMES
+    )
     assert tasks["eef_twist"].joint_names == list(FR5_JOINT_NAMES)
     assert tasks["trajectory"].joint_names == list(FR5_JOINT_NAMES)
     # A jog takes over from a planned trajectory.
@@ -88,6 +89,41 @@ def test_keyboard_jogs_the_wrist_through_the_connection() -> None:
         ("fr5connection", "position_command"): "arm_position_command",
         ("ControlCoordinator", "arm_joint_state"): "joint_state",
     }
+
+
+def test_replacement_gripper_can_be_selected_from_the_cli() -> None:
+    parser = BlueprintConfigParser(keyboard_teleop_fr5.solidify())
+    config = parser.parse(
+        ["--fr5connection.gripper-index", "2", "--fr5connection.gripper-type", "1"], environ={}
+    ).module_configs["fr5connection"]
+    assert (config["gripper_index"], config["gripper_type"]) == (2, 1)
+
+
+def test_planner_gripper_urdf_can_be_replaced_from_the_cli(tmp_path: Path) -> None:
+    urdf = tmp_path / "jaw.urdf"
+    urdf.write_text(PGI_140_80_URDF.read_text())
+    parser = BlueprintConfigParser(keyboard_teleop_fr5.solidify())
+    kwargs = parser.parse(["--gripper-urdf", str(urdf)], environ={}).module_configs[
+        "fr5manipulationmodule"
+    ]
+    assert kwargs["gripper_urdf"] == urdf
+    assert FR5ManipulationConfig(model=make_fr5_model_config()).gripper_urdf == PGI_140_80_URDF
+
+
+def test_hardware_teleop_is_ready_with_just_the_six_arm_readings() -> None:
+    _, modules = _modules(keyboard_teleop_fr5)
+    [declaration] = modules[FR5TwistCoordinator]["connections"]
+    source = ConnectionSource(declaration, ["position_command"], ["joint_state"], 0.1)
+    home = [math.radians(angle) for angle in FR5_HOME_DEG]
+
+    source.on_message("joint_state", JointState(name=list(FR5_JOINT_NAMES), position=home))
+
+    assert source.ready_for_control()
+    assert source.command({}) == {
+        f"{joint}/position": angle for joint, angle in zip(FR5_JOINT_NAMES, home, strict=True)
+    }
+    assert set(_tasks(modules)) == {"eef_twist", "trajectory"}
+    assert "gripper_tasks" not in modules[FR5ManipulationModule]
 
 
 def test_jogs_sliders_and_plans_all_keep_to_one_speed_below_what_the_connection_refuses() -> None:
@@ -164,24 +200,14 @@ def test_no_command_reaches_a_soft_limit_where_the_controller_faults() -> None:
         assert math.degrees(joint.upper) == pytest.approx(upper - 2.0)
 
 
-def test_simulation_composes_a_mock_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(global_config, "simulation", "mujoco")
-    blueprint = _simulated_teleop().solidify()
-
-    assert not any(atom.module is FR5Connection for atom in blueprint.blueprints)
-    [mock] = [atom for atom in blueprint.blueprints if atom.module is MockJointConnection]
-    assert mock.kwargs["source"] == "arm"
-    assert mock.kwargs["state_rate_hz"] == 125.0
-    assert blueprint.remapping_map[(mock.name, "position_command")] == "arm_position_command"
-
-
 class _LocalRPC(Mock, RPCSpec):
     """Keep module lifecycle calls in process."""
 
 
-def test_home_is_the_folded_pose_and_the_planner_accepts_it() -> None:
+@pytest.mark.parametrize("gripper_urdf", [None, PGI_140_80_URDF])
+def test_home_is_the_folded_pose_and_the_planner_accepts_it(gripper_urdf: Path | None) -> None:
     pytest.importorskip("roboplan.core")
-    config = make_fr5_model_config()
+    config = make_fr5_model_config(gripper_urdf)
     assert config.home_joints is not None
     assert config.home_joints == pytest.approx([math.radians(angle) for angle in FR5_HOME_DEG])
     world = RoboPlanWorld()
@@ -193,75 +219,112 @@ def test_home_is_the_folded_pose_and_the_planner_accepts_it() -> None:
     )
 
 
-def test_the_gripper_blueprint_opens_and_closes_arm_gripper_from_the_keyboard() -> None:
-    _, modules = _modules(keyboard_teleop_fr5)
-    tasks = _tasks(modules)
-    declaration = modules[FR5TwistCoordinator]["connections"][0]
-    source = ConnectionSource(declaration, ["position_command"], ["joint_state"], 0.1)
-
-    assert modules[FR5Connection] == {"gripper": True}
-    assert list(declaration.joint_commands) == [*FR5_JOINT_NAMES, FR5_GRIPPER_JOINT]
-    assert modules[ManipulationModule]["gripper_tasks"] == {"manipulator": tasks["gripper"].name}
-    # The arm's tasks leave the gripper to its own.
-    assert tasks["eef_twist"].joint_names == list(FR5_JOINT_NAMES)
-    assert tasks["trajectory"].joint_names == list(FR5_JOINT_NAMES)
-
-    task = control_task_registry.create(
-        "gripper", tasks["gripper"], hardware={}, connections={"arm": source}
+def test_keyboard_gripper_commands_are_forwarded_unless_estopped() -> None:
+    coordinator = FR5TwistCoordinator(
+        connections=[fr5_coordinator_connection()], rpc_transport=_LocalRPC
     )
-    # The keyboard's "[" sends 1.0, fully open; "]" sends 0.0.
-    assert task.on_gripper_command(Float32(data=1.0), 1.0)
-    opened = task.compute(_state([0.0] * 6, 1.008))
-    assert task.on_gripper_command(Float32(data=0.0), 2.0)
-    closed = task.compute(_state([0.0] * 6, 2.008))
-
-    assert opened is not None and opened.joint_names == [FR5_GRIPPER_JOINT]
-    assert opened.positions == pytest.approx([0.04])
-    assert closed is not None and closed.positions == pytest.approx([0.0])
-
-
-def test_the_simulated_gripper_starts_closed_beside_the_arm_at_home(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(global_config, "simulation", "mujoco")
-    blueprint = _simulated_teleop().solidify()
-    [mock] = [atom for atom in blueprint.blueprints if atom.module is MockJointConnection]
-    arm = MockJointConnection(**mock.kwargs, rpc_transport=_LocalRPC)
-    arm.set_transport("position_command", Mock())
-    readings: list[JointState] = []
-    arm.joint_state.subscribe(readings.append)
-    arm.start()
+    keys = Out(Float32, "gripper_command")
+    coordinator.set_transport("arm_joint_state", Mock())
+    coordinator.set_transport("gripper_command", Mock(subscribe=lambda cb, _: keys.subscribe(cb)))
+    forwarded: list[Float32] = []
+    coordinator.tool_opening.subscribe(forwarded.append)
     try:
-        wait_until(lambda: readings, timeout=1, interval=0.01)
+        coordinator.start()
+        keys.publish(Float32(data=1))
+        coordinator.set_estop(True)
+        keys.publish(Float32(data=0.5))
+        coordinator.set_estop(False)
+        keys.publish(Float32(data=0))
     finally:
-        arm.stop()
+        coordinator.stop()
 
-    assert readings[0].name == [*FR5_JOINT_NAMES, FR5_GRIPPER_JOINT]
-    assert readings[0].position == pytest.approx(
-        [*(math.radians(angle) for angle in FR5_HOME_DEG), 0.0]
-    )
-
-
-def test_the_planner_accepts_the_gripper_and_home_keeps_it_clear_of_the_arm() -> None:
-    pytest.importorskip("roboplan.core")
-    config = make_fr5_model_config(gripper=True)
-    assert config.home_joints is not None
-    assert config.planning_groups[0].tip_link == "gripper_tcp"
-    world = RoboPlanWorld()
-    world.load_model(prepare_robot_model(config))
-    world.finalize()
-
-    assert world.check_config_collision_free(
-        JointState(name=list(FR5_JOINT_NAMES), position=list(config.home_joints))
-    )
+    assert [msg.data for msg in forwarded] == [1, 0]
 
 
 def test_without_a_gripper_the_arm_alone_is_driven_and_planned() -> None:
     _, modules = _modules(_keyboard_teleop(gripper=False).remappings(fr5_remaps()))
     declaration = modules[FR5TwistCoordinator]["connections"][0]
 
-    assert modules[FR5Connection] == {"gripper": False}
+    assert FR5Connection in modules
     assert list(declaration.joint_commands) == list(FR5_JOINT_NAMES)
     assert set(_tasks(modules)) == {"eef_twist", "trajectory"}
-    assert "gripper_tasks" not in modules[ManipulationModule]
-    assert modules[ManipulationModule]["model"].planning_groups[0].tip_link == "wrist3_link"
+    assert "gripper_tasks" not in modules[FR5ManipulationModule]
+    assert modules[FR5ManipulationModule]["gripper_urdf"] is None
+
+
+def test_the_coordinator_asks_the_planner_for_the_gripper() -> None:
+    blueprint, _ = _modules(keyboard_teleop_fr5)
+    [coordinator] = [atom for atom in blueprint.blueprints if atom.module is FR5TwistCoordinator]
+
+    assert resolve_module_refs(blueprint)[coordinator.name, "_planner"] == "fr5manipulationmodule"
+
+
+def test_a_jog_turns_about_the_gripper_tip() -> None:
+    _, modules = _modules(keyboard_teleop_fr5)
+    coordinator = FR5TwistCoordinator(**modules[FR5TwistCoordinator], rpc_transport=_LocalRPC)
+    coordinator._planner = Mock(gripper_mount=lambda: (str(PGI_140_80_URDF), 0.007))
+    coordinator.set_transport("arm_joint_state", Mock())
+    coordinator.set_transport("gripper_command", Mock())
+    try:
+        coordinator.start()
+        [config] = [task for task in coordinator.config.tasks if task.type == "eef_twist"]
+    finally:
+        coordinator.stop()
+    assert config.params["target_frame"] == "gripper_tcp"
+
+    task = control_task_registry.create(config.type, config, hardware={}, connections={})
+    frames = ("gripper_tcp", "wrist3_link")
+    # Mid-range, and slow enough for the joints to keep up with the target.
+    positions = [math.radians(angle) for angle in (0.0, -90.0, 90.0, -90.0, 90.0, 0.0)]
+    start = task.current_frame_poses(_state(positions, 1.0), frames)
+    for tick in range(1, 501):
+        twist = TwistStamped()
+        twist.angular.y = 0.05
+        assert task.on_ee_twist_command(twist, 1.0 + tick * 0.008)
+        command = task.compute(_state(positions, 1.0 + tick * 0.008))
+        assert command is not None
+        positions = list(command.positions)
+    end = task.current_frame_poses(_state(positions, 6.0), frames)
+
+    def moved(frame: str) -> float:
+        return math.dist(
+            (start[frame].x, start[frame].y, start[frame].z),
+            (end[frame].x, end[frame].y, end[frame].z),
+        )
+
+    # The wrist is 0.243 m behind the tip, and swings 0.2 rad around it.
+    assert moved("gripper_tcp") < 0.001
+    assert moved("wrist3_link") == pytest.approx(0.048, abs=0.002)
+
+
+def test_the_planner_holds_the_fingers_where_the_controller_measures_them() -> None:
+    pytest.importorskip("roboplan.core")
+    planner = FR5ManipulationModule(model=make_fr5_model_config(), rpc_transport=_LocalRPC)
+    home = [math.radians(angle) for angle in FR5_HOME_DEG]
+    arm = JointState(ts=1.0, name=list(FR5_JOINT_NAMES), position=home)
+    try:
+        planner._initialize_planning()
+        assert planner.gripper_mount() == (str(PGI_140_80_URDF), 0.007)
+        assert planner._world_monitor is not None
+
+        def jaw() -> float:
+            state = planner._world_monitor.get_current_joint_state()
+            assert state.name == [*FR5_JOINT_NAMES, "arm/gripper_finger1_joint"]
+            assert state.position[:6] == pytest.approx(home)
+            return state.position[6]
+
+        # Open until the controller reports.
+        planner._on_joint_state(arm)
+        assert jaw() == pytest.approx(0.04)
+        planner._on_opening(Float32(data=0.25))
+        planner._on_joint_state(arm)
+        assert jaw() == pytest.approx(0.01)
+
+        planner._started = True
+        goal = [angle - math.radians(5.0) for angle in home]
+        result = planner.plan_to_joints(
+            {"manipulator": JointState(name=list(FR5_JOINT_NAMES), position=goal)}
+        )
+        assert result.plan is not None, result.message
+    finally:
+        planner.stop()

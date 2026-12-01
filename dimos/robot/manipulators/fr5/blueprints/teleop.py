@@ -17,9 +17,8 @@
 DimOS fetches the SDK and model on first run. Enable the arm locally, then
 `dimos run keyboard-teleop-fr5` jogs the wrist from the
 keyboard, and plans and runs trajectories from the Viser UI (the planning
-extra); a jog takes over from a running trajectory. With `--simulation`, a mock
-connection that echoes its targets stands in for the arm.
-The DH PGI-140-80 gripper on the flange opens and closes with `[` and `]`.
+extra); a jog takes over from a running trajectory.
+`[` and `]` open and close the controller's configured gripper.
 
 Nothing here stops a jog at the edge of the arm's reach or before the arm
 meets itself: keep jogs short and watch the arm.
@@ -27,34 +26,41 @@ meets itself: keep jogs short and watch the arm.
 
 from __future__ import annotations
 
-import math
-from typing import Any
+from dataclasses import replace
+from pathlib import Path
+from typing import Protocol
 
-from dimos.control.connection.mock_joint_connection import MockJointConnection
-from dimos.control.contract.limits import movable_joints
+from reactivex.disposable import Disposable
+
 from dimos.control.coordinator import TaskConfig
 from dimos.control.tasks.trajectory_task.trajectory_task import joint_trajectory_task
-from dimos.core.coordination.blueprints import Blueprint, MetaBlueprint, autoconnect
-from dimos.core.global_config import global_config
+from dimos.core.coordination.blueprints import MetaBlueprint, autoconnect
+from dimos.core.core import rpc
 from dimos.core.module import ModuleBase
 from dimos.core.stream import In, Out
+from dimos.manipulation.grippers.description import PGI_140_80_URDF
+from dimos.manipulation.manipulation_module import ManipulationModule, ManipulationModuleConfig
 from dimos.msgs.sensor_msgs.JointState import JointState
-from dimos.robot.manipulators.common.blueprints import planner
+from dimos.msgs.std_msgs.Float32 import Float32
 from dimos.robot.manipulators.common.coordinators import ArmTwistCoordinator
 from dimos.robot.manipulators.common.topics import EEF_TWIST_TASK_NAME
 from dimos.robot.manipulators.fr5.config import (
-    FR5_GRIPPER_JOINT,
-    FR5_HOME_DEG,
+    FR5_GRIPPER_MOUNT_M,
     FR5_JOINT_NAMES,
     FR5_MAX_JOINT_VELOCITY_RAD_S,
     fr5_coordinator_connection,
-    fr5_model,
     make_fr5_model_config,
 )
 from dimos.robot.manipulators.fr5.connection import LINK_TIMEOUT_S, SERVO_PERIOD_S, FR5Connection
+from dimos.spec.utils import Spec
 from dimos.teleop.keyboard.keyboard_teleop_module import KeyboardTeleopModule
+from dimos.utils.logging_config import setup_logger
 
-_GRIPPER_TASK_NAME = "arm_gripper"
+logger = setup_logger()
+
+
+class FR5GripperMount(Spec, Protocol):
+    def gripper_mount(self) -> tuple[str, float]: ...
 
 
 class FR5TwistCoordinator(ArmTwistCoordinator):
@@ -63,39 +69,106 @@ class FR5TwistCoordinator(ArmTwistCoordinator):
 
     arm_position_command: Out[JointState]
     arm_joint_state: In[JointState]
+    tool_opening: Out[Float32]
+    _planner: FR5GripperMount | None = None
+
+    @rpc
+    def start(self) -> None:
+        urdf, mount_m = self._planner.gripper_mount() if self._planner else ("", 0.0)
+        if urdf:
+            # Jog about the planner's gripper tip.
+            model = make_fr5_model_config(Path(urdf), mount_m)
+            logger.info("FR5 jogs turn about the gripper", frame=model.planning_groups[0].tip_link)
+            self.config.tasks = [
+                replace(
+                    task,
+                    params={
+                        **task.params,
+                        "robot_model": model,
+                        "target_frame": model.planning_groups[0].tip_link,
+                    },
+                )
+                if task.type == "eef_twist"
+                else task
+                for task in self.config.tasks
+            ]
+        super().start()
+        self.register_disposable(Disposable(self.gripper_command.subscribe(self._forward_gripper)))
+
+    def _forward_gripper(self, opening: Float32) -> None:
+        with self._hardware_lock:
+            if not self._estopped:
+                self.tool_opening.publish(opening)
 
 
-def fr5_connection(gripper: bool = False) -> Blueprint:
-    """``FR5Connection``, or a mock that echoes its targets when ``--simulation`` is on.
-
-    Args:
-        gripper: With the gripper on the flange; see ``fr5_model``.
+class FR5ManipulationConfig(ManipulationModuleConfig):
     """
-    if global_config.simulation:
-        # The mock names each model joint under its source, so it takes them bare.
-        model = fr5_model(gripper)
-        # At zero the wrist is singular, where a straight jog spins j4 and j6.
-        # A gripper starts closed.
-        home = [*(math.radians(angle) for angle in FR5_HOME_DEG), *([0.0] if gripper else [])]
-        return MockJointConnection.blueprint(
-            source="arm",
-            model=model,
-            state_rate_hz=1 / SERVO_PERIOD_S,
-            initial_positions={
-                joint.name: position
-                for joint, position in zip(movable_joints(model), home, strict=True)
-            },
-        )
-    return FR5Connection.blueprint(gripper=gripper)
+    Attributes:
+        gripper_urdf: The gripper on the flange, for collision checks; see
+            ``describe_gripper`` for what the file must hold. None plans the bare arm.
+        gripper_mount_m: From the flange's face to the gripper's root link, metres.
+    """
+
+    gripper_urdf: Path | None = PGI_140_80_URDF
+    gripper_mount_m: float = FR5_GRIPPER_MOUNT_M
+
+
+class FR5ManipulationModule(ManipulationModule):
+    """Plan with the configured gripper on the flange, its fingers where the
+    controller measures them."""
+
+    config: FR5ManipulationConfig
+    tool_opening_state: In[Float32]
+    # The one driven finger joint, with its open and closed positions.
+    _jaw: tuple[str, float, float] | None = None
+    _jaw_position = 0.0
+
+    @rpc
+    def start(self) -> None:
+        super().start()
+        self.register_disposable(Disposable(self.tool_opening_state.subscribe(self._on_opening)))
+
+    @rpc
+    def gripper_mount(self) -> tuple[str, float]:
+        """The gripper's URDF ("" for none) and its distance from the flange's face."""
+        return str(self.config.gripper_urdf or ""), self.config.gripper_mount_m
+
+    def _initialize_planning(self) -> None:
+        model = make_fr5_model_config(self.config.gripper_urdf, self.config.gripper_mount_m)
+        fingers = model.gripper.finger_joints if model.gripper else {}
+        if len(fingers) == 1 and model.home_joints is not None:
+            [(joint, (opened, closed))] = fingers.items()
+            # Open until the controller reports: the wider shape.
+            self._jaw, self._jaw_position = (joint, opened, closed), opened
+            model = model.model_copy(
+                update={
+                    "joint_names": [*model.joint_names, joint],
+                    "home_joints": [*model.home_joints, opened],
+                }
+            )
+        self.config.model = model
+        super()._initialize_planning()
+
+    def _on_opening(self, opening: Float32) -> None:
+        if self._jaw is not None and 0 <= opening.data <= 1:
+            _, opened, closed = self._jaw
+            self._jaw_position = closed + (opened - closed) * opening.data
+
+    def _on_joint_state(self, msg: JointState) -> None:
+        if self._jaw is not None and self._jaw[0] not in msg.name:
+            moving = len(msg.velocity) == len(msg.name)
+            msg = JointState(
+                ts=msg.ts,
+                name=[*msg.name, self._jaw[0]],
+                position=[*msg.position, self._jaw_position],
+                velocity=[*msg.velocity, 0.0] if moving else [],
+            )
+        super()._on_joint_state(msg)
 
 
 def fr5_remaps() -> list[tuple[type[ModuleBase], str, str]]:
-    """The connection's ports, onto the coordinator's ports for the robot named "arm"."""
-    connection: type[ModuleBase] = (
-        MockJointConnection if global_config.simulation else FR5Connection
-    )
     return [
-        (connection, "position_command", "arm_position_command"),
+        (FR5Connection, "position_command", "arm_position_command"),
         (FR5TwistCoordinator, "arm_joint_state", "joint_state"),
     ]
 
@@ -109,37 +182,19 @@ def _keyboard_teleop(gripper: bool = True) -> MetaBlueprint:
     or as ``FR5CONNECTION__IP``.
 
     Args:
-        gripper: With the gripper on the flange; see ``fr5_model``. ``[`` and
-            ``]`` then open and close it, as the joint ``arm/gripper``.
+        gripper: Enable jaw commands on the controller, and plan with the gripper
+            that ``--gripper-urdf`` names.
     """
-    model = make_fr5_model_config(gripper)
-    gripper_tasks = (
-        # arm/gripper is how far each finger is from closed: open at its upper limit.
-        [
-            TaskConfig(
-                name=_GRIPPER_TASK_NAME,
-                type="gripper",
-                joint_names=[FR5_GRIPPER_JOINT],
-                priority=20,
-            )
-        ]
-        if gripper
-        else []
-    )
-    planner_options: dict[str, Any] = (
-        {"gripper_tasks": {"manipulator": _GRIPPER_TASK_NAME}} if gripper else {}
-    )
+    model = make_fr5_model_config()
     return autoconnect(
         KeyboardTeleopModule.blueprint(),
         FR5TwistCoordinator.blueprint(
             instance_name="ControlCoordinator",
-            connections=[fr5_coordinator_connection(gripper)],
+            connections=[fr5_coordinator_connection()],
             tick_rate=1 / SERVO_PERIOD_S,
             reading_timeout_s=LINK_TIMEOUT_S,
             tasks=[
                 # Move the wrist by the twists that come in on ``ee_twist_command``.
-                # The task goes idle 0.3 s after the last twist; the connection's
-                # deadman then ends the servo session, and the next twist starts another.
                 TaskConfig(
                     name=EEF_TWIST_TASK_NAME,
                     type="eef_twist",
@@ -158,11 +213,14 @@ def _keyboard_teleop(gripper: bool = True) -> MetaBlueprint:
                     priority=10,
                     velocity_limits=dict.fromkeys(FR5_JOINT_NAMES, FR5_MAX_JOINT_VELOCITY_RAD_S),
                 ),
-                *gripper_tasks,
             ],
         ),
-        fr5_connection(gripper),
-        planner(model=model, visualization={"backend": "viser"}, **planner_options),
+        FR5Connection.blueprint(gripper=gripper),
+        FR5ManipulationModule.blueprint(
+            model=model,
+            visualization={"backend": "viser"},
+            **({} if gripper else {"gripper_urdf": None}),
+        ),
     )
 
 

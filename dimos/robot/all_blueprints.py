@@ -286,6 +286,7 @@ all_modules = {
     "flow-base-connection": "dimos.robot.flowbase.connection.FlowBaseConnection",
     "flow-base-coordinator": "dimos.control.blueprints.mobile.FlowBaseCoordinator",
     "fr5-connection": "dimos.robot.manipulators.fr5.connection.FR5Connection",
+    "fr5-manipulation-module": "dimos.robot.manipulators.fr5.blueprints.teleop.FR5ManipulationModule",
     "fr5-twist-coordinator": "dimos.robot.manipulators.fr5.blueprints.teleop.FR5TwistCoordinator",
     "front-camera": "dimos.teleop.hosted.blueprints.cloudflare.FrontCamera",
     "g1-collection-recorder": "dimos.robot.unitree.g1.blueprints.basic.unitree_g1_teleop.G1CollectionRecorder",

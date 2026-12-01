@@ -25,27 +25,31 @@ uv run dimos run keyboard-teleop-fr5
 
 An arm at another address takes `--fr5connection.ip <IP>` after the blueprint name.
 
-Add `--simulation` to try it without the arm.
-
 The first run downloads FAIRINO's SDK and the arm's model, so it needs internet access once. A computer that only reaches the arm has to run it once with internet access beforehand; the SDK is then kept in `~/.cache/dimos/fairino/`.
 
 The address set with `ip addr add` is lost when the controller restarts or the cable is unplugged: add it again.
 
 ## Gripper
 
-`keyboard-teleop-fr5` expects a DH-Robotics PGI-140-80 on the flange, driven by the controller over the tool-end RS-485; the keyboard's `[` and `]` open and close it. In Python, `gripper=False` leaves it out: `fr5_model`, `make_fr5_model_config` and `FR5Connection.blueprint` each take it.
+With the mounted gripper configured on the controller, `[` requests 100% open and `]` requests 0% open. A dedicated gripper worker serializes and coalesces rapid key presses, pauses any active `ServoJ` session before calling the controller, resets and activates an inactive or faulted jaw with `ActGripper(index, 0)` followed by `ActGripper(index, 1)`, and sends the latest target with non-blocking `MoveGripper` (`block=1`). After the reply, fresh CNDE jaw feedback must show motion complete within one percentage point of the target, or status 2 (contact) while closing, after which `ServoJ` resumes automatically on the next arm command. The confirmation log includes the measured opening and motion status. A timeout leaves the outcome unconfirmed and discards any queued target. Arm startup requires only joint feedback.
 
-Configure the gripper once in the WebAPP, under Initial Setup > Peripherals > Gripper, as manufacturer DH (大寰), type PGI-140, device ID 1. To change a configuration, select it and clear it first.
+The blueprint defaults to jaw index 1 and parallel jaws (type 0). For a replacement, use its controller jaw number (1–16) and jaw type (0 parallel, 1 rotary), as defined in [FAIRINO Python SDK 3.9.5](https://fairino-doc-en.readthedocs.io/3.9.5/SDKManual/PythonRobotPeripherals.html#control-jaws). For example, for rotary jaws at index 2, run:
 
-A gripper that is not activated is reset and activated when the blueprint starts, and again by `clear_errors()`: **its fingers then run through their travel to find its ends, so nothing may be between them.** It is then opened, as is a gripper that was activated on the WebAPP and not moved since: until its first move the controller reports it closed wherever its fingers are. If it does not activate, the log says so and the gripper takes no target; the arm works as without it, and `clear_errors()` tries again.
+```bash
+uv run dimos run keyboard-teleop-fr5 --fr5connection.gripper-index 2 --fr5connection.gripper-type 1
+```
 
-The gripper is the joint `arm/gripper`: how far each finger is from closed, 0 m to 0.04 m (80 mm between the fingers). It moves at 30 % speed and force. It still opens and closes while a fault holds the arm.
+Set the move speed, force, and controller timeout with `--fr5connection.gripper-speed-pct`, `--fr5connection.gripper-force-pct`, and `--fr5connection.gripper-timeout-ms`. The blueprint defaults are 100%, 20%, and 10000 ms.
 
-The arm stands still while the gripper moves and for 2 seconds after, about 6 seconds in all, and a trajectory or a jog under way is dropped and has to be given again. This controller stops answering for over a second as a gripper move ends, which a moving arm's command stream does not survive, so the stream is ended first and started again afterwards.
+The planner checks collisions for the gripper too, and plans to the point between its fingertips. It reads the gripper from a URDF, by default DH's PGI-140-80 (`dimos/manipulation/grippers/pgi_140_80/pgi_140_80.urdf`), always with the fingers closed. For another gripper, or another adapter plate thickness (default 0.007 m), run:
 
-Its model, `pgi140.urdf`, is boxes around the parts of DH's meshes, on a 7 mm adapter plate (`FR5_GRIPPER_MOUNT_M` in `config.py`). The fingers open along the flange's x, with the gripper's cable socket on the +x side.
+```bash
+uv run dimos run keyboard-teleop-fr5 --gripper-urdf /path/to/gripper.urdf --gripper-mount-m 0.01
+```
 
-Set the gripper's weight and centre of mass as the tool load on the pendant, or the controller's collision detection goes by the bare flange.
+The URDF's root link is the mounting face, z towards the fingers. A link whose name ends in `tcp` is where plans end; without one they end at the wrist. Every joint that moves carries a finger. Shapes are boxes, cylinders or spheres, or meshes given by absolute path. A mimic joint's name must sort after the joint it copies. Keyboard jogs still turn about the wrist.
+
+Set the mounted tool's weight and centre of mass on the pendant for the controller's collision detection.
 
 ## Limits
 
